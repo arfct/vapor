@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi, afterEach } from "vitest";
 import { createHmac } from "node:crypto";
 import {
   eventCatalog,
@@ -11,19 +11,22 @@ import {
   webhookUrlError,
   subscriptionId,
   signWebhook,
+  postSigned,
+  verifyCallback,
   grantTtlMs,
   SUBSCRIPTION_TTL_FLOOR_MS,
 } from "~/../agents/events";
 
 describe("event catalog", () => {
-  it("lists the four event types with schemas and delivery modes", () => {
+  it("lists the event types with schemas and delivery modes", () => {
     const catalog = eventCatalog();
-    expect(catalog.map((e) => e.name)).toEqual(["document.changed", "mention", "document.expiring", "thread.reply"]);
+    expect(catalog.map((e) => e.name)).toEqual(["comment.created", "document.changed", "mention", "document.expiring", "thread.reply"]);
     const expiring = catalog.find((e) => e.name === "document.expiring")!;
     expect((expiring.payloadSchema as { properties: Record<string, unknown> }).properties).toHaveProperty("expires_at");
     for (const e of catalog) {
       expect(e.delivery).toContain("poll");
       expect(e.delivery).toContain("webhook");
+      expect(e.delivery).toContain("push");
       expect(e.inputSchema).toMatchObject({ required: ["doc_id"] });
     }
   });
@@ -34,6 +37,47 @@ describe("event catalog", () => {
     expect(eventTypeByName("document.changed")?.internalType).toBe("doc_changed");
     expect(eventTypeByName("document.expiring")?.internalType).toBe("doc_expiring");
     expect(eventTypeByName("nope")).toBeNull();
+  });
+});
+
+describe("callback verification", () => {
+  const args = { url: "https://relay.example.com/hook", secret: "whsec_" + btoa("0123456789abcdef01234567"), subscriptionId: "sub_1" };
+  const answering = (respond: (challenge: string) => Response | Promise<Response>) =>
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url: string, init: RequestInit) => respond((JSON.parse(String(init.body)) as { challenge: string }).challenge)),
+    );
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("passes only an exact echo of the challenge", async () => {
+    answering((challenge) => Response.json({ challenge }));
+    expect(await verifyCallback(args)).toBeNull();
+    answering((challenge) => Response.json({ challenge: `${challenge}x` }));
+    expect(await verifyCallback(args)).toBe("challenge_failed");
+    answering(() => new Response("ok"));
+    expect(await verifyCallback(args)).toBe("challenge_failed");
+    answering(() => new Response("null"));
+    expect(await verifyCallback(args)).toBe("challenge_failed");
+  });
+
+  it("names why a callback could not be used, and never follows a redirect", async () => {
+    answering(() => new Response(null, { status: 302, headers: { Location: "https://10.0.0.1/" } }));
+    expect(await verifyCallback(args)).toBe("http_4xx");
+    expect(vi.mocked(fetch).mock.calls[0][1]).toMatchObject({ redirect: "manual" });
+    answering(() => new Response("no", { status: 503 }));
+    expect(await verifyCallback(args)).toBe("http_5xx");
+    answering(() => Promise.reject(new DOMException("slow", "TimeoutError")));
+    expect(await verifyCallback(args)).toBe("timeout");
+    answering(() => Promise.reject(new TypeError("refused")));
+    expect(await verifyCallback(args)).toBe("connection_refused");
+  });
+
+  it("does not retry a delivery the receiver refused for good", async () => {
+    const post = { ...args, messageId: "m", body: '{"challenge":""}' };
+    for (const [status, retryable] of [[410, false], [413, false], [301, false], [429, true], [500, true]] as const) {
+      answering(() => new Response(null, { status }));
+      expect(await postSigned(post)).toMatchObject({ ok: false, retryable });
+    }
   });
 });
 

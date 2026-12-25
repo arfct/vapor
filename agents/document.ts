@@ -901,8 +901,8 @@ class DocumentAgent extends Agent {
 
   /**
    * Records comment.created for something a person wrote. `told` are the
-   * agents another event has already gone to; the document's creator is
-   * woken for the rest.
+   * agents it was addressed to, which another event has already gone to;
+   * when there are none, the document's creator is woken for it.
    */
   private recordComment(thread: ThreadData, reply: ThreadReply | null, told: Set<string>): void {
     const author = reply ? reply.author : thread.author;
@@ -2058,8 +2058,8 @@ class DocumentAgent extends Agent {
    * Queues a wake for the agent an event concerns, through its owner's
    * identity-wide wake target (docs/plans/2026-09-06-agent-wake-plan.md):
    * mentions and thread replies for the agent they name, and a plain comment
-   * for the agent that created the document, unless `told` says another
-   * event has reached it. Never digests, and only for signed-in agents (a
+   * for the agent that created the document, unless `told` says it was
+   * addressed to some agent already: one comment, one answer. Never digests, and only for signed-in agents (a
    * roster row with an owner). Without a Registry binding (the test
    * harness) it is a no-op.
    *
@@ -2074,7 +2074,7 @@ class DocumentAgent extends Agent {
     const plain = internalType === "comment_created";
     if (!plain && internalType !== "mention" && internalType !== "thread_reply") return;
     const agent = plain ? this.creatorAgent() : data.agent;
-    if (!agent || (plain && told?.has(agent)) || !this.ownerOf(agent)) return;
+    if (!agent || (plain && told?.size) || !this.ownerOf(agent)) return;
 
     const threadId = data.threadId ?? data.thread_id;
     const event: WakeEvent = {

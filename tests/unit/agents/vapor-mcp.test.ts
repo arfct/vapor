@@ -291,7 +291,7 @@ describe("create_document", () => {
     const req = stub.fetch.mock.calls[0][0] as unknown as Request;
     expect(req.method).toBe("POST");
     expect(req.headers.get("Content-Type")).toBeNull();
-    expect(stub.agentJoin).toHaveBeenCalledWith(expect.objectContaining({ kind: "principal", id: "p-ada" }));
+    expect(stub.agentJoin).toHaveBeenCalledWith(expect.objectContaining({ kind: "principal", id: "p-ada" }), undefined, { creator: true });
   });
 
   it("seeds content, names the anonymous creator after its client, and notes it cannot edit", async () => {
@@ -338,6 +338,7 @@ describe("events JSON-RPC methods", () => {
       name: "mention",
       cursor: null,
       maxEvents: 5,
+      fromNow: true,
     });
 
     const sub = await client.request(
@@ -369,6 +370,29 @@ describe("events JSON-RPC methods", () => {
     );
     expect(unsub).toEqual({});
     expect(docStub("abcd1234").eventsUnsubscribe.mock.calls[0][1]).toEqual({ name: "mention", url: "https://hook" });
+  });
+
+  it("declares events both ways, and offers no stream to a client that cannot open one", async () => {
+    const { agent, client } = await connect(signedIn);
+    // Read at the server: the SDK's client drops capabilities it has no field for.
+    const declared = (agent.server.server as unknown as { getCapabilities(): unknown }).getCapabilities();
+    expect(declared).toMatchObject({ events: {}, extensions: { "io.modelcontextprotocol/events": {} } });
+    const { events } = (await client.request({ method: "events/list" } as never, any)) as { events: { delivery: string[] }[] };
+    for (const e of events) expect(e.delivery).toEqual(["webhook", "poll"]);
+  });
+
+  it("reports a failed callback with the code and reason ChatGPT reads, and lets unsubscribe repeat", async () => {
+    const { client } = await connect(signedIn);
+    const params = { name: "mention", arguments: { doc_id: "abcd1234" }, delivery: { mode: "webhook", url: "https://hook", secret: "s" } };
+    docStub("abcd1234").eventsSubscribe.mockResolvedValue({
+      error: { code: "callback_endpoint", message: "no", data: { reason: "challenge_failed" } },
+    } as never);
+    await expect(client.request({ method: "events/subscribe", params } as never, any)).rejects.toMatchObject({
+      code: -32015,
+      data: { reason: "challenge_failed" },
+    });
+    docStub("abcd1234").eventsUnsubscribe.mockResolvedValue({ error: { code: "not_found", message: "none" } } as never);
+    expect(await client.request({ method: "events/unsubscribe", params } as never, any)).toEqual({});
   });
 
   it("maps document errors onto the extension's JSON-RPC codes", async () => {

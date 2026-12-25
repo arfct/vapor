@@ -178,7 +178,7 @@ Ported from subpixel's dependency-free auth stack. Full design: `docs/plans/2026
 #### Testing Constraints
 
 - The `agents` package uses `cloudflare:` imports — it **cannot** be imported in plain Vitest. Test agent logic through integration tests or mock the imports. Unit tests should focus on pure logic in `app/lib/` and `app/shared/`.
-- Coverage thresholds ramp linearly from 0% to 80% between Feb–Dec 2026 (see `vitest.config.ts`).
+- Coverage minimums are fixed at what `main` had on 2026-12-25 (see `vitest.config.ts`). Raise them when coverage rises; do not lower them to pass a PR.
 - Tests live in `tests/unit/` and `tests/integration/`, mirroring the source structure.
 
 #### ESLint Conventions

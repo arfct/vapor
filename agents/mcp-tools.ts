@@ -24,11 +24,12 @@ export interface DocStub {
   agentResolveThread(identity: AgentIdentity, args: unknown): Promise<unknown>;
   agentEditComment(identity: AgentIdentity, args: unknown): Promise<unknown>;
   agentDeleteComment(identity: AgentIdentity, args: unknown): Promise<unknown>;
-  agentJoin(identity: AgentIdentity, status?: string): Promise<unknown>;
+  agentJoin(identity: AgentIdentity, status?: string, opts?: { creator?: boolean }): Promise<unknown>;
   agentLeave(identity: AgentIdentity): Promise<unknown>;
   agentAwaitEvents(identity: AgentIdentity, args: unknown): Promise<unknown>;
   eventsList(identity: AgentIdentity): Promise<unknown>;
   eventsPoll(identity: AgentIdentity, args: unknown): Promise<unknown>;
+  eventsStream(identity: AgentIdentity, args: unknown): Promise<unknown>;
   eventsSubscribe(identity: AgentIdentity, args: unknown): Promise<unknown>;
   eventsUnsubscribe(identity: AgentIdentity, args: unknown): Promise<unknown>;
   documentSummary(): Promise<{ exists: boolean; title: string | null; createdAt: string | null; expiresAt: string | null }>;
@@ -640,7 +641,7 @@ export const TOOLS: ToolDef[] = [
     description:
       "Poll one event type for occurrences after a cursor (experimental — mirrors the draft MCP Events extension). Returns events plus a new cursor; empty results include retryAfterMs — wait at least that long before polling again. Prefer events_subscribe when you have a webhook receiver.",
     schema: {
-      name: z.string().describe("Event type name from events_list, e.g. mention."),
+      name: z.string().describe("Event type name from events_list, e.g. comment.created."),
       cursor: z
         .string()
         .nullable()
@@ -668,9 +669,9 @@ export const TOOLS: ToolDef[] = [
     annotations: PRESENCE,
     securitySchemes: SIGNED_IN,
     description:
-      "Register a webhook for an event type (experimental — mirrors the draft MCP Events extension). The server POSTs each occurrence to your HTTPS URL, signed per Standard Webhooks with your whsec_ secret. Requires the signed-in /mcp endpoint. Idempotent per (you, url, name): re-subscribing refreshes the TTL — which runs to the document's remaining lifetime by default — and reactivates a suspended subscription.",
+      "Register a webhook for an event type (experimental — mirrors the draft MCP Events extension). The server POSTs each occurrence to your HTTPS URL, signed per Standard Webhooks with your whsec_ secret. Before the first delivery to a URL it POSTs a signed JSON body with type `verification` and a `challenge`; your endpoint must answer 2xx with a JSON object holding the same `challenge`, or the call fails. Redirects are not followed. Requires the signed-in /mcp endpoint. Idempotent per (you, url, name): re-subscribing refreshes the TTL — which runs to the document's remaining lifetime by default — and reactivates a suspended subscription.",
     schema: {
-      name: z.string().describe("Event type name from events_list, e.g. mention."),
+      name: z.string().describe("Event type name from events_list, e.g. comment.created."),
       url: z.string().describe("HTTPS webhook URL to POST occurrences to."),
       secret: z
         .string()

@@ -19,6 +19,8 @@ import { YjsProvider } from "~/lib/yjs-provider";
 import { MAX_AGENTS_PER_DOC, type AgentCapability, type AgentIdentity } from "~/shared/agent-protocol";
 import { yDocToMarkdown } from "~/shared/rich-markdown";
 import { RATE_LIMITS } from "~/shared/rate-limit-policy";
+import type { ThreadData } from "~/shared/types";
+import type { WakeEvent } from "~/shared/wake-policy";
 
 /* ------------------------------------------------------------------ */
 /*  Mock Agent base class                                              */
@@ -2994,6 +2996,16 @@ describe("DocumentAgent", () => {
       cleanup(client);
     }
 
+    /** Answers a verification challenge, or null when the POST is a delivery. */
+    function echoChallenge(init?: RequestInit): Response | null {
+      const body = JSON.parse(String(init?.body)) as { type?: string; challenge?: string };
+      return body.type === "verification" ? Response.json({ challenge: body.challenge }) : null;
+    }
+
+    beforeEach(() => {
+      vi.stubGlobal("fetch", vi.fn(async (_url: string, init: RequestInit) => echoChallenge(init) ?? new Response("ok")));
+    });
+
     afterEach(() => {
       vi.unstubAllGlobals();
       vi.useRealTimers();
@@ -3003,6 +3015,7 @@ describe("DocumentAgent", () => {
       const { agent, id } = await setupDoc();
       const r = await agent.eventsList(id);
       expect("events" in r && r.events.map((e) => e.name)).toEqual([
+        "comment.created",
         "document.changed",
         "mention",
         "document.expiring",
@@ -3094,6 +3107,8 @@ describe("DocumentAgent", () => {
       const { agent, id } = await setupDoc();
       const calls: { url: string; headers: Record<string, string>; body: string }[] = [];
       vi.stubGlobal("fetch", vi.fn(async (url: string, init: RequestInit) => {
+        const echo = echoChallenge(init);
+        if (echo) return echo;
         calls.push({
           url: String(url),
           headers: init.headers as Record<string, string>,
@@ -3110,7 +3125,7 @@ describe("DocumentAgent", () => {
       const call = calls[0];
       expect(call.url).toBe(URL);
       expect(call.headers["X-MCP-Subscription-Id"]).toMatch(/^sub_/);
-      expect(call.headers["webhook-id"]).toMatch(/^test-doc:\d+$/);
+      expect(call.headers["webhook-id"]).toMatch(/^test-doc_\d+$/);
       const body = JSON.parse(call.body) as { name: string; data: { agent: string } };
       expect(body).toMatchObject({ name: "mention", data: { agent: "scribe" } });
 
@@ -3124,10 +3139,9 @@ describe("DocumentAgent", () => {
 
     it("does not deliver another agent's mention", async () => {
       const { agent, id } = await setupDoc();
+      await agent.eventsSubscribe(id, { name: "mention", url: URL, secret: SECRET });
       const fetchMock = vi.fn(async () => new Response("ok", { status: 200 }));
       vi.stubGlobal("fetch", fetchMock);
-
-      await agent.eventsSubscribe(id, { name: "mention", url: URL, secret: SECRET });
       // Enroll a second agent, then mention only that one.
       await agent.agentJoin(identity({ id: "email:b@x.com", name: "other" }));
       mention(agent, " hi @other only");
@@ -3136,23 +3150,219 @@ describe("DocumentAgent", () => {
       expect(fetchMock).not.toHaveBeenCalled();
     });
 
+    describe("comments", () => {
+      const person = { id: "human-1", name: "Nico", color: "#000", colorLight: "#fff" };
+      const ada = () => identity({ id: "google:ada", name: "ada", label: "Ada's Claude" });
+      const bob = () => identity({ id: "google:bob", name: "bob", label: "Bob's Claude" });
+
+      function write(agent: InstanceType<typeof DocumentAgent>, id: string, change: (t: ThreadData) => void) {
+        const client = connectYjsClient(agent);
+        const threads = client.doc.getMap<string>("threads");
+        const raw = threads.get(id);
+        const thread: ThreadData = raw
+          ? (JSON.parse(raw) as ThreadData)
+          : { id, commentText: "", author: person, createdAt: 1, resolved: false, replies: [] };
+        change(thread);
+        threads.set(id, JSON.stringify(thread));
+        cleanup(client);
+      }
+      const comment = (agent: InstanceType<typeof DocumentAgent>, id: string, text: string) =>
+        write(agent, id, (t) => { t.commentText = text; t.highlightText = "Body"; });
+      const answer = (agent: InstanceType<typeof DocumentAgent>, id: string, text: string) =>
+        write(agent, id, (t) => { t.replies.push({ id: `r${t.replies.length}`, author: person, text, createdAt: 2 }); });
+      async function heard(agent: InstanceType<typeof DocumentAgent>, who: AgentIdentity, name: string) {
+        const r = await agent.eventsPoll(who, { name });
+        if ("error" in r) throw new Error(r.error.message);
+        return r.events.map((e) => e.data);
+      }
+
+      it("reports what people write to anyone subscribed, and never what agents write", async () => {
+        const { agent } = await setupDoc();
+        await agent.agentRead(ada());
+        await agent.agentRead(bob());
+        comment(agent, "t1", "Why?");
+        expect(await agent.agentReply(ada(), { threadId: "t1", text: "Because." })).toMatchObject({ ok: true });
+        answer(agent, "t1", "Really?");
+        write(agent, "t1", (t) => { t.resolved = true; });
+        expect(await heard(agent, bob(), "comment.created")).toEqual([
+          { doc_id: "test-doc", thread_id: "t1", comment_id: "t1", is_reply: false, text: "Why?", quote: "Body", author: "Nico" },
+          { doc_id: "test-doc", thread_id: "t1", comment_id: "r1", is_reply: true, text: "Really?", quote: "Body", author: "Nico" },
+        ]);
+      });
+
+      it("tells every signed-in agent in a thread about a person's reply", async () => {
+        const { agent } = await setupDoc();
+        await agent.agentRead(bob());
+        comment(agent, "t1", "Why?");
+        await agent.agentReply(ada(), { threadId: "t1", text: "Because." });
+        answer(agent, "t1", "Really?");
+        expect(await heard(agent, ada(), "thread.reply")).toMatchObject([{ agent: "ada", threadId: "t1", text: "Really?" }]);
+        expect(await heard(agent, bob(), "thread.reply")).toEqual([]);
+      });
+
+      it("does not take a person for the agent whose name they share", async () => {
+        const { agent } = await setupDoc();
+        await agent.agentRead(ada());
+        write(agent, "t1", (t) => { t.commentText = "Mine"; t.author = { ...person, name: "ada" }; });
+        answer(agent, "t1", "Reply");
+        expect(await heard(agent, ada(), "thread.reply")).toEqual([]);
+      });
+
+      it("starts a cursorless poll from now for the extension, from the start for the tool", async () => {
+        const { agent, id } = await setupDoc();
+        comment(agent, "t1", "Before");
+        const now = await agent.eventsPoll(id, { name: "comment.created", cursor: null, fromNow: true });
+        if ("error" in now) throw new Error(now.error.message);
+        expect(now.events).toEqual([]);
+        comment(agent, "t2", "After");
+        const next = await agent.eventsPoll(id, { name: "comment.created", cursor: now.cursor, fromNow: true });
+        expect("events" in next && next.events.map((e) => e.data.text)).toEqual(["After"]);
+        expect(await heard(agent, id, "comment.created")).toHaveLength(2);
+      });
+
+      describe("streams", () => {
+        function listen(agent: InstanceType<typeof DocumentAgent>, ticket: string) {
+          const frames: unknown[] = [];
+          const conn = Object.assign(createConnection(), {
+            state: null as unknown,
+            setState(state: unknown) { this.state = state; },
+            send(data: unknown) { frames.push(typeof data === "string" ? JSON.parse(data) : data); },
+          });
+          return agent
+            .onConnect(conn as never, { request: new Request(`https://do/?events_ticket=${ticket}`) } as never)
+            .then(() => ({ conn, frames }));
+        }
+
+        it("replays from the cursor, then delivers live, and carries no editor traffic", async () => {
+          const { agent } = await setupDoc();
+          await agent.agentRead(ada());
+          comment(agent, "t1", "Missed");
+          const opened = await agent.eventsStream(ada(), { name: "comment.created", cursor: "s0" });
+          if ("error" in opened) throw new Error(opened.error.message);
+          const { conn, frames } = await listen(agent, opened.ticket);
+          comment(agent, "t2", "Live");
+          await agent.agentInsert(ada(), { where: "append", markdown: "An edit" });
+          expect(frames).toMatchObject([
+            { occurrence: { data: { text: "Missed" } } },
+            { occurrence: { data: { text: "Live" } } },
+          ]);
+          expect(conn.closed).toBe(false);
+          await agent.revokeAgentEntry("ada");
+          expect(conn.closeCode).toBe(4403);
+        });
+
+        it("spends a ticket once, and refuses one it never issued", async () => {
+          const { agent } = await setupDoc();
+          const opened = await agent.eventsStream(ada(), { name: "mention" });
+          if ("error" in opened) throw new Error(opened.error.message);
+          expect((await listen(agent, opened.ticket)).conn.closed).toBe(false);
+          for (const ticket of [opened.ticket, "made-up", ""]) {
+            const { conn, frames } = await listen(agent, ticket);
+            expect(conn.closeCode).toBe(4401);
+            expect(frames).toEqual([]);
+          }
+        });
+      });
+
+      describe("wakes", () => {
+        type Wake = { principal: string; event: WakeEvent };
+        async function wakeable(wake = vi.fn(async (_: Wake) => ({ fired: true, status: 200 }) as unknown)) {
+          vi.useFakeTimers({ toFake: ["Date"] });
+          const { agent } = await setupDoc();
+          (agent as unknown as { registryStub: () => unknown }).registryStub = () =>
+            Promise.resolve({ wake, addEnrollment: async () => {}, removeEnrollment: async () => {} });
+          const owned = (i: AgentIdentity) => ({ ...i, owner: i.id });
+          await agent.agentJoin(owned(ada()), undefined, { creator: true });
+          await agent.agentRead(owned(bob()));
+          const pass = async (ms: number) => {
+            vi.setSystemTime(Date.now() + ms);
+            await agent.alarm();
+            await settle();
+          };
+          return { agent, wake, pass };
+        }
+        const settle = () => new Promise((r) => setTimeout(r, 0));
+
+        it("wakes the creator once for comments that come together, after the last person has left", async () => {
+          const { agent, wake, pass } = await wakeable();
+          comment(agent, "t1", "One");
+          comment(agent, "t2", "Two");
+          await agent.onClose(createConnection() as never, 1000, "", true);
+          await pass(10_000);
+          expect(wake).not.toHaveBeenCalled();
+          await pass(21_000);
+          expect(wake).toHaveBeenCalledTimes(1);
+          expect(wake.mock.calls[0][0]).toMatchObject({
+            principal: "google:ada",
+            event: { name: "comment.created", text: "One", threadId: "t1", also: [{ text: "Two", threadId: "t2" }] },
+          });
+        });
+
+        it("wakes a mentioned agent at once, and only once when it is also the creator", async () => {
+          const { agent, wake, pass } = await wakeable();
+          comment(agent, "t1", "@ada why?");
+          await settle();
+          expect(wake).toHaveBeenCalledTimes(1);
+          expect(wake.mock.calls[0][0].event).toMatchObject({ name: "mention" });
+          await pass(60_000);
+          expect(wake).toHaveBeenCalledTimes(1);
+        });
+
+        it("keeps a wake the Registry throttled and sends it later", async () => {
+          const replies: unknown[] = [{ fired: false, reason: "throttled" }];
+          const { agent, wake, pass } = await wakeable(vi.fn(async (_: Wake) => replies.shift() ?? { fired: true, status: 200 }));
+          comment(agent, "t1", "@bob hello");
+          await settle();
+          expect(wake).toHaveBeenCalledTimes(1);
+          await pass(32_000);
+          expect(wake).toHaveBeenCalledTimes(2);
+          expect(wake.mock.calls[1][0].event).toEqual(wake.mock.calls[0][0].event);
+        });
+      });
+    });
+
+    it("sends nothing to a callback that does not echo the challenge, and asks again only for a new URL", async () => {
+      const { agent, id } = await setupDoc();
+      vi.stubGlobal("fetch", vi.fn(async () => new Response("ok")));
+      expect(await agent.eventsSubscribe(id, { name: "mention", url: URL, secret: SECRET })).toMatchObject({
+        error: { code: "callback_endpoint", data: { reason: "challenge_failed" } },
+      });
+      expect(subsRows()).toHaveLength(0);
+
+      const fetchMock = vi.fn(async (_url: string, init: RequestInit) => echoChallenge(init)!);
+      vi.stubGlobal("fetch", fetchMock);
+      await agent.eventsSubscribe(id, { name: "mention", url: URL, secret: SECRET });
+      await agent.eventsSubscribe(id, { name: "comment.created", url: URL, secret: SECRET });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      const other = identity({ id: "email:b@x.com", name: "other" });
+      await agent.eventsSubscribe(other, { name: "mention", url: URL, secret: SECRET });
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+
     it("suspends only after sustained failure, and re-subscribe reactivates", async () => {
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
       const { agent, id } = await setupDoc();
+      await agent.eventsSubscribe(id, { name: "mention", url: URL, secret: SECRET });
       const fetchMock = vi.fn(async () => new Response("no", { status: 500 }));
       vi.stubGlobal("fetch", fetchMock);
 
       // Delivery signs the payload with WebCrypto before its first fetch,
       // and that resolves on a real I/O tick the fake clock never waits
-      // for. Spin real ticks until the attempt has started, then advance
-      // the fake clock through the (setTimeout-based) retry ladder.
+      // for, and every retry signs again. Spin real ticks until an attempt
+      // has started, then advance the fake clock to the next one.
       const untilFetchCalls = async (n: number) => {
         while (fetchMock.mock.calls.length < n) {
           await new Promise((r) => setImmediate(r));
         }
+        await new Promise((r) => setImmediate(r));
       };
-
-      await agent.eventsSubscribe(id, { name: "mention", url: URL, secret: SECRET });
+      const burnRetries = async (from: number) => {
+        await untilFetchCalls(from);
+        await vi.advanceTimersByTimeAsync(1_000);
+        await untilFetchCalls(from + 1);
+        await vi.advanceTimersByTimeAsync(5_000);
+        await untilFetchCalls(from + 2);
+      };
 
       // A body mention invites once per document (#116), so the second
       // mention here is a comment, which notifies every time.
@@ -3160,8 +3370,7 @@ describe("DocumentAgent", () => {
       const para = client.doc.getXmlFragment("default").get(0) as Y.XmlElement;
       const ytext = para.get(0) as Y.XmlText;
       ytext.insert(ytext.length, " one @scribe");
-      await untilFetchCalls(1);
-      await vi.advanceTimersByTimeAsync(10_000); // burn the retry ladder
+      await burnRetries(1);
       expect(subsRows()[0].failing_since).not.toBeNull();
       expect(subsRows()[0].active).toBe(1);
 
@@ -3178,8 +3387,7 @@ describe("DocumentAgent", () => {
           replies: [],
         }),
       );
-      await untilFetchCalls(4);
-      await vi.advanceTimersByTimeAsync(10_000);
+      await burnRetries(4);
       expect(subsRows()[0].active).toBe(0);
       cleanup(client);
 

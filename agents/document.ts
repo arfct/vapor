@@ -44,7 +44,8 @@ import {
   isValidWebhookSecret,
   webhookUrlError,
   subscriptionId,
-  signWebhook,
+  postSigned,
+  verifyCallback,
   grantTtlMs,
   DELIVERY_RETRY_DELAYS_MS,
   SUSPEND_AFTER_FAILING_MS,
@@ -77,7 +78,7 @@ import {
 import type { ThreadData, ThreadReply, UserInfo } from "../app/shared/types";
 import { threadIdForComment } from "../app/shared/thread-id";
 import { stripInlineMarkdown } from "../app/shared/quote-text";
-import type { WakeEvent } from "../app/shared/wake-policy";
+import { WAKE_BATCH_MAX, WAKE_BATCH_MS, WAKE_MIN_INTERVAL_MS, type WakeEvent } from "../app/shared/wake-policy";
 import { configuredOrigin } from "../app/shared/site";
 import type Registry from "./registry";
 
@@ -93,6 +94,18 @@ type DocEventType = "mention" | "thread_reply" | "doc_changed";
  * typing echoed back (#40). Human edits arrive with a null origin.
  */
 type AgentOrigin = "agent" | { kind: "agent"; actor: string };
+
+/** What an event listener's socket is for; kept on the connection, so it survives hibernation. */
+interface EventListener {
+  agent: string;
+  event: string;
+}
+
+/** The listener behind a connection, or null for an editor's. */
+function listenerOf(connection: Connection): EventListener | null {
+  const state = (connection as unknown as { state?: { eventListener?: EventListener } | null }).state;
+  return state?.eventListener ?? null;
+}
 
 function agentOrigin(actor: string): AgentOrigin {
   return { kind: "agent", actor };
@@ -136,6 +149,17 @@ const IDLE_TASK_PREFIX = "idle:";
 const SNAPSHOT_TASK = "snapshot";
 /** The scheduled task that fires document.expiring (#83). */
 const EXPIRING_TASK = "expiring";
+/** Prefix of the scheduled task that sends an agent's queued wakes. */
+const WAKE_TASK_PREFIX = "wake:";
+/** Kept a little over the Registry's own per-document interval, so a batch is not refused by it. */
+const WAKE_SPACING_MS = WAKE_MIN_INTERVAL_MS + 1_000;
+/** How long an events/stream ticket waits for its socket. */
+const STREAM_TICKET_MS = 30_000;
+/** Close codes an event listener's socket ends with; workers/mcp-modern.ts reads them. */
+const STREAM_REFUSED = 4401;
+const STREAM_REVOKED = 4403;
+/** Longest comment text carried in an event; the document has the rest. */
+const EVENT_TEXT_MAX = 4_000;
 /** How far ahead of deletion document.expiring fires. */
 const EXPIRING_LEAD_MS = 6 * 60 * 60 * 1000;
 
@@ -455,6 +479,12 @@ class DocumentAgent extends Agent {
 
   /** Resolvers parked by agentAwaitEvents long-polls with nothing to return yet; flushed by recordEvent. */
   private eventWaiters: (() => void)[] = [];
+  /** events/stream calls waiting for their socket, by single-use ticket. */
+  private streamTickets = new Map<string, EventListener & { since: number; floor: number; expires: number }>();
+  /** Webhook deliveries not yet acknowledged or abandoned, by subscription. */
+  private inFlight = new Map<string, Set<number>>();
+  /** When each agent was last woken; the Registry holds the authoritative limit. */
+  private lastWakeAt = new Map<string, number>();
   /** Timestamp of the last "doc_changed" digest event, to cap it at one per 30s. */
   private lastDigestAt = new Map<string, number>();
 
@@ -627,6 +657,16 @@ class DocumentAgent extends Agent {
       )
     `;
 
+    // Wakes waiting to be sent together. Rows, not memory: the document
+    // sleeps between the comment and the alarm that sends them.
+    this.sql`
+      CREATE TABLE IF NOT EXISTS wake_queue (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        agent TEXT,
+        event TEXT
+      )
+    `;
+
     // Load persisted state
     const rows = this.sql<{ value: ArrayBuffer }>`
       SELECT value FROM doc_state WHERE key = 'state'
@@ -760,19 +800,18 @@ class DocumentAgent extends Agent {
       }
     });
 
-    // Human replies to an agent-authored thread: notify that agent. Only
-    // fires when a reply was actually *added* — compares the previous
-    // replies.length (from event.changes.keys' oldValue, the prior raw
-    // JSON) against the new one, so a resolve toggle or any other edit to
-    // an already-replied-to thread doesn't re-fire the notification.
+    // Comments and replies. Only fires when one was actually *added* —
+    // compares the previous replies.length (from event.changes.keys'
+    // oldValue, the prior raw JSON) against the new one, so a resolve toggle
+    // or any other edit to a thread doesn't re-fire the notification.
     const threadsMap = this.doc.getMap<string>("threads");
     threadsMap.observe((event, transaction) => {
       if (transaction.origin === "agent") return;
       const actor = agentActor(transaction.origin);
       const tagged = actor ? { actor } : {};
 
-      const rosterNames = this.getRosterTargetsSync();
-      if (rosterNames.length === 0) return;
+      const roster = this.getRosterTargetsSync();
+      if (roster.length === 0) return;
 
       for (const key of event.keysChanged) {
         const raw = threadsMap.get(key);
@@ -785,15 +824,20 @@ class DocumentAgent extends Agent {
         }
         const change = event.changes.keys.get(key);
         if (!change) continue;
+        const threadAuthor = this.agentBehind(thread.author, roster);
+
         if (change.action === "add") {
           // A brand-new thread: its comment text is also in the body as a
           // `{>>…<<}` run, which the body scan skips, so a comment naming an
           // agent is notified from here, every time (#116). The thread's
           // author is not mentioning itself.
-          for (const name of findMentions(thread.commentText ?? "", rosterNames)) {
-            if (name === actor || name === thread.author?.name) continue;
+          const told = new Set<string>();
+          for (const name of findMentions(thread.commentText ?? "", roster)) {
+            if (name === actor || name === threadAuthor) continue;
+            told.add(name);
             this.recordEvent("mention", { agent: name, text: thread.commentText, threadId: thread.id, ...tagged });
           }
+          if (!actor) this.recordComment(thread, null, told);
           continue;
         }
         if (change.action !== "update") continue;
@@ -804,29 +848,97 @@ class DocumentAgent extends Agent {
         } catch {
           continue;
         }
-        if (thread.replies.length <= previousReplyCount) continue;
 
-        const lastReply = thread.replies[thread.replies.length - 1];
-        if (!lastReply) continue;
+        for (let i = previousReplyCount; i < thread.replies.length; i++) {
+          const reply = thread.replies[i];
+          if (!reply) continue;
+          const replyAuthor = this.agentBehind(reply.author, roster);
 
-        // A reply lives only in the threads map, so the body scan never
-        // sees it: `@agent` inside a reply is notified from here. The
-        // thread's own author is covered by thread_reply below.
-        for (const name of findMentions(lastReply.text ?? "", rosterNames)) {
-          if (name === actor || name === lastReply.author?.name || name === thread.author?.name) continue;
-          this.recordEvent("mention", { agent: name, text: lastReply.text, threadId: thread.id, ...tagged });
+          // A person's reply goes to every agent that has spoken in the
+          // thread. An agent's goes to the thread's author alone: two agents
+          // answering each other's replies would never stop.
+          const listeners = new Set<string>();
+          if (threadAuthor) listeners.add(threadAuthor);
+          if (!actor && !replyAuthor) {
+            for (const earlier of thread.replies.slice(0, i)) {
+              const name = this.agentBehind(earlier.author, roster);
+              if (name) listeners.add(name);
+            }
+          }
+          if (actor) listeners.delete(actor);
+          if (replyAuthor) listeners.delete(replyAuthor);
+
+          // A reply lives only in the threads map, so the body scan never
+          // sees it: `@agent` inside a reply is notified from here, unless
+          // thread_reply is about to tell that agent anyway.
+          const told = new Set(listeners);
+          for (const name of findMentions(reply.text ?? "", roster)) {
+            if (name === actor || name === replyAuthor || name === threadAuthor || listeners.has(name)) continue;
+            told.add(name);
+            this.recordEvent("mention", { agent: name, text: reply.text, threadId: thread.id, ...tagged });
+          }
+          for (const name of listeners) {
+            this.recordEvent("thread_reply", { agent: name, threadId: thread.id, text: reply.text, ...tagged });
+          }
+          if (!actor) this.recordComment(thread, reply, told);
         }
-
-        if (!rosterNames.some((target) => target.name === thread.author?.name)) continue;
-        if (lastReply.author?.name === thread.author.name || actor === thread.author.name) continue;
-        this.recordEvent("thread_reply", { agent: thread.author.name, threadId: thread.id, ...tagged });
       }
     });
 
     return { doc: this.doc, awareness: this.awareness };
   }
 
-  async onConnect(connection: Connection, _ctx: ConnectionContext) {
+  /**
+   * The roster agent that wrote a comment or reply, or null for a person.
+   * Agents stamp `agent:<roster name>` as the author id; `name` is what
+   * readers see ("Ada's Claude") and only matches for authors with no id.
+   */
+  private agentBehind(author: UserInfo | undefined, roster: MentionTarget[]): string | null {
+    if (!author) return null;
+    const name = author.id ? (author.id.startsWith("agent:") ? author.id.slice("agent:".length) : null) : author.name;
+    return roster.some((target) => target.name === name) ? name : null;
+  }
+
+  /**
+   * Records comment.created for something a person wrote. `told` are the
+   * agents it was addressed to, which another event has already gone to;
+   * when there are none, the document's creator is woken for it.
+   */
+  private recordComment(thread: ThreadData, reply: ThreadReply | null, told: Set<string>): void {
+    const author = reply ? reply.author : thread.author;
+    // A browser can create the thread for a comment an agent wrote inline.
+    if (author?.id?.startsWith("agent:")) return;
+    const origin = configuredOrigin((this as unknown as { env?: Env }).env ?? ({} as Env));
+    this.recordEvent(
+      "comment_created",
+      {
+        thread_id: thread.id,
+        comment_id: reply ? reply.id : thread.id,
+        is_reply: reply !== null,
+        text: ((reply ? reply.text : thread.commentText) ?? "").slice(0, EVENT_TEXT_MAX),
+        ...(thread.highlightText ? { quote: thread.highlightText.slice(0, EVENT_TEXT_MAX) } : {}),
+        ...(author?.name ? { author: author.name } : {}),
+        ...(origin ? { url: `${origin}/${this.name}` } : {}),
+      },
+      told,
+    );
+  }
+
+  /** The agent that created this document with create_document, if one did. */
+  private creatorAgent(): string | null {
+    const rows = this.sql<{ value: ArrayBuffer | Uint8Array }>`
+      SELECT value FROM doc_state WHERE key = 'creatorAgent'
+    `;
+    return rows.length > 0 ? new TextDecoder().decode(rows[0].value) : null;
+  }
+
+  async onConnect(connection: Connection, ctx: ConnectionContext) {
+    const ticket = ctx?.request ? new URL(ctx.request.url).searchParams.get("events_ticket") : null;
+    if (ticket !== null) {
+      this.acceptListener(connection, ticket);
+      return;
+    }
+
     const { doc, awareness } = this.ensureInitialised();
 
     // Send SyncStep1 to the new client
@@ -861,6 +973,7 @@ class DocumentAgent extends Agent {
   }
 
   async onMessage(connection: Connection, message: WSMessage) {
+    if (listenerOf(connection)) return; // listeners only listen
     if (typeof message === "string") {
       this.handleControlMessage(connection, message);
       return;
@@ -912,6 +1025,7 @@ class DocumentAgent extends Agent {
     _reason: string,
     _wasClean: boolean,
   ) {
+    if (listenerOf(connection)) return;
     if (this.awareness) {
       // Remove this client's awareness state
       awarenessProtocol.removeAwarenessStates(
@@ -934,7 +1048,7 @@ class DocumentAgent extends Agent {
     if (!this.hasHumanConnections()) {
       this.flushDocState();
       this.maybeSnapshot("idle");
-      this.clearSchedule();
+      this.clearPresenceSchedule();
       this.agentPresence.clear();
     }
   }
@@ -997,10 +1111,24 @@ class DocumentAgent extends Agent {
     this.scheduledDue.clear();
   }
 
+  /**
+   * Forgets what only matters while someone is watching. Queued wakes and
+   * the expiry notice are for agents that are elsewhere, so they stay.
+   */
+  private clearPresenceSchedule(): void {
+    for (const { key } of this.sql<{ key: string }>`SELECT key FROM schedule`) {
+      if (key === EXPIRING_TASK || key.startsWith(WAKE_TASK_PREFIX)) continue;
+      this.sql`DELETE FROM schedule WHERE key = ${key}`;
+      this.scheduledDue.delete(key);
+    }
+  }
+
   /** Runs one due task. Unknown keys are dropped silently: they belong to a newer or older build. */
   private runScheduledTask(key: string): void {
     if (key.startsWith(IDLE_TASK_PREFIX)) {
       this.setAgentPresence(key.slice(IDLE_TASK_PREFIX.length), null);
+    } else if (key.startsWith(WAKE_TASK_PREFIX)) {
+      this.sendWakes(key.slice(WAKE_TASK_PREFIX.length));
     } else if (key === SNAPSHOT_TASK) {
       this.maybeSnapshot("idle");
     } else if (key === EXPIRING_TASK) {
@@ -1110,6 +1238,8 @@ class DocumentAgent extends Agent {
     this.sql`DELETE FROM block_changes`;
     // Webhook subscriptions die with the document.
     this.sql`DELETE FROM subscriptions`;
+    this.sql`DELETE FROM wake_queue`;
+    this.streamTickets.clear();
     // So does its version history.
     this.sql`DELETE FROM versions`;
     // And every deadline that was waiting on this alarm.
@@ -1513,10 +1643,11 @@ class DocumentAgent extends Agent {
    * cursor once woken, so no event data needs to travel through the
    * resolver itself.
    */
-  private recordEvent(type: string, payload: unknown): void {
+  private recordEvent(type: string, payload: unknown, told?: Set<string>): void {
     this.ensureInitialised();
+    const createdAt = Date.now();
     this.sql`
-      INSERT INTO events (type, payload, created_at) VALUES (${type}, ${JSON.stringify(payload)}, ${Date.now()})
+      INSERT INTO events (type, payload, created_at) VALUES (${type}, ${JSON.stringify(payload)}, ${createdAt})
     `;
     // ORDER BY + last element rather than MAX(): behaves identically on
     // real SQLite and stays within what the test harness's SQL fake parses.
@@ -1524,8 +1655,10 @@ class DocumentAgent extends Agent {
       SELECT seq FROM events ORDER BY seq ASC
     `;
     const seq = seqRows.length ? seqRows[seqRows.length - 1].seq : 0;
-    this.dispatchWebhooks(seq, type, payload);
-    this.dispatchWake(seq, type, payload);
+    const row: EventRow = { seq, type, payload: JSON.stringify(payload), created_at: createdAt };
+    this.dispatchStreams(row);
+    this.dispatchWebhooks(row);
+    this.dispatchWake(seq, type, payload, told);
     const waiters = this.eventWaiters;
     this.eventWaiters = [];
     for (const resolve of waiters) resolve();
@@ -1586,6 +1719,9 @@ class DocumentAgent extends Agent {
         // Never an agent's own doing (its edits, its comments), and
         // addressed events only to their addressee.
         if (data.actor === self) continue;
+        // This deprecated feed predates comment.created, and every comment
+        // it was meant to carry arrives here as a mention or a reply.
+        if (row.type === "comment_created") continue;
         if (type === "mention" || type === "thread_reply") {
           if (data.agent !== self) continue;
         }
@@ -1653,7 +1789,7 @@ class DocumentAgent extends Agent {
    */
   async eventsPoll(
     identity: AgentIdentity,
-    args: { name: string; cursor?: string | null; maxEvents?: number },
+    args: { name: string; cursor?: string | null; maxEvents?: number; maxAgeMs?: number; fromNow?: boolean },
   ): Promise<
     | {
         events: EventOccurrence[];
@@ -1672,10 +1808,13 @@ class DocumentAgent extends Agent {
     if (!type) {
       return { error: { code: "not_found", message: `Unknown event type: ${args.name}` } };
     }
-    const since = decodeCursor(args.cursor);
+    // No cursor means "from now" to the extension's own method and "from the
+    // start of the log" to the events_poll tool, which has always read it so.
+    const since = args.cursor == null && args.fromNow ? this.latestEventSeq() : decodeCursor(args.cursor);
     if (since === null) {
       return { error: { code: "invalid_params", message: `Unparseable cursor: ${args.cursor}` } };
     }
+    const floor = args.cursor != null && args.maxAgeMs !== undefined ? Date.now() - args.maxAgeMs : 0;
     const maxEvents = Math.min(Math.max(args.maxEvents ?? 50, 1), 200);
     const self = verified.entry.name;
 
@@ -1685,40 +1824,117 @@ class DocumentAgent extends Agent {
     const out: EventOccurrence[] = [];
     let lastSeq = since;
     let hasMore = false;
+    let truncated = false;
     for (const row of rows) {
       if (out.length >= maxEvents) {
         hasMore = true;
         break;
       }
       lastSeq = Math.max(lastSeq, row.seq);
-      if (row.type !== type.internalType) continue;
-      let payload: unknown;
-      try {
-        payload = JSON.parse(row.payload) as unknown;
-      } catch {
-        continue;
-      }
-      const data = payload as { agent?: string; actor?: string };
-      if (data.actor === self) continue; // its own edit or comment
-      if (type.addressed && data.agent !== self) continue;
-      const occurrence = buildOccurrence({
-        docId: this.name,
-        seq: row.seq,
-        internalType: row.type,
-        payload,
-        createdAt: row.created_at,
-      });
-      if (occurrence) out.push(occurrence);
+      const occurrence = this.occurrenceFor(row, args.name, self);
+      if (!occurrence) continue;
+      if (row.created_at < floor) truncated = true;
+      else out.push(occurrence);
     }
 
     return {
       events: out,
       cursor: encodeCursor(lastSeq),
-      truncated: false,
+      truncated,
       hasMore,
       nextPollMs: POLL_RETRY_AFTER_MS,
       ...(out.length === 0 ? { retryAfterMs: POLL_RETRY_AFTER_MS } : {}),
     };
+  }
+
+  private latestEventSeq(): number {
+    const rows = this.sql<{ seq: number }>`
+      SELECT seq FROM events ORDER BY seq ASC
+    `;
+    return rows.length ? rows[rows.length - 1].seq : 0;
+  }
+
+  /**
+   * A logged event as `agent` should receive it on a subscription to
+   * `eventName`, or null when it is not theirs: another type, addressed to
+   * someone else, or their own doing.
+   */
+  private occurrenceFor(row: EventRow, eventName: string, agent: string): EventOccurrence | null {
+    const type = eventTypeByName(eventName);
+    if (!type || row.type !== type.internalType) return null;
+    let payload: { agent?: string; actor?: string };
+    try {
+      payload = JSON.parse(row.payload) as { agent?: string; actor?: string };
+    } catch {
+      return null;
+    }
+    if (payload.actor === agent) return null;
+    if (type.addressed && payload.agent !== agent) return null;
+    return buildOccurrence({ docId: this.name, seq: row.seq, internalType: row.type, payload, createdAt: row.created_at });
+  }
+
+  /**
+   * The document's half of `events/stream`. The response stream and its
+   * heartbeat live in the Worker (workers/mcp-modern.ts), because a stream
+   * held here would keep this Durable Object awake for as long as anyone
+   * listens. The Worker connects a WebSocket with the ticket instead, and
+   * hibernation keeps that open while the document sleeps.
+   */
+  async eventsStream(
+    identity: AgentIdentity,
+    args: { name: string; cursor?: string | null; maxAgeMs?: number },
+  ): Promise<{ ticket: string; cursor: string; truncated: boolean } | { error: AgentError }> {
+    const verified = await this.verifyIdentity(identity);
+    if ("error" in verified) return verified;
+    if (!eventTypeByName(args.name)) {
+      return { error: { code: "not_found", message: `Unknown event type: ${args.name}` } };
+    }
+    if (!this.docExists()) return { error: { code: "doc_not_found", message: "Document not found" } };
+    const since = args.cursor == null ? this.latestEventSeq() : decodeCursor(args.cursor);
+    if (since === null) {
+      return { error: { code: "invalid_params", message: `Unparseable cursor: ${args.cursor}` } };
+    }
+    const now = Date.now();
+    const agent = verified.entry.name;
+    const floor = args.cursor != null && args.maxAgeMs !== undefined ? now - args.maxAgeMs : 0;
+    const missed = this.sql<EventRow>`SELECT * FROM events WHERE seq > ${since} ORDER BY seq ASC`;
+    const truncated = missed.some((row) => row.created_at < floor && this.occurrenceFor(row, args.name, agent));
+
+    for (const [key, waiting] of this.streamTickets) if (waiting.expires < now) this.streamTickets.delete(key);
+    const ticket = crypto.randomUUID();
+    this.streamTickets.set(ticket, { agent, event: args.name, since, floor, expires: now + STREAM_TICKET_MS });
+    return { ticket, cursor: encodeCursor(since), truncated };
+  }
+
+  /** Turns a ticketed connection into a listener and sends what it missed. */
+  private acceptListener(connection: Connection, ticket: string): void {
+    const waiting = this.streamTickets.get(ticket);
+    this.streamTickets.delete(ticket);
+    if (!waiting || waiting.expires < Date.now()) {
+      connection.close(STREAM_REFUSED, "Unknown or expired ticket");
+      return;
+    }
+    const { agent, event, since, floor } = waiting;
+    (connection as unknown as { setState(state: unknown): void }).setState({ eventListener: { agent, event } });
+    const missed = this.sql<EventRow>`SELECT * FROM events WHERE seq > ${since} ORDER BY seq ASC`;
+    for (const row of missed) {
+      const occurrence = row.created_at < floor ? null : this.occurrenceFor(row, event, agent);
+      if (occurrence) connection.send(JSON.stringify({ occurrence }));
+    }
+  }
+
+  private dispatchStreams(row: EventRow): void {
+    for (const conn of this.getConnections()) {
+      const listener = listenerOf(conn);
+      if (!listener) continue;
+      const occurrence = this.occurrenceFor(row, listener.event, listener.agent);
+      if (occurrence) conn.send(JSON.stringify({ occurrence }));
+    }
+  }
+
+  /** Everyone editing or reading in a browser: every connection but event listeners. */
+  private *editorConnections(): Iterable<Connection> {
+    for (const conn of this.getConnections()) if (!listenerOf(conn)) yield conn;
   }
 
   /**
@@ -1731,7 +1947,7 @@ class DocumentAgent extends Agent {
    */
   async eventsSubscribe(
     identity: AgentIdentity,
-    args: { name: string; url: string; secret: string; ttlMs?: number | null },
+    args: { name: string; url: string; secret: string; ttlMs?: number | null; cursor?: string | null; maxAgeMs?: number },
   ): Promise<
     | { id: string; refreshBefore: string; cursor: string; truncated: boolean }
     | { error: AgentError }
@@ -1763,9 +1979,31 @@ class DocumentAgent extends Agent {
       };
     }
 
-    const now = Date.now();
+    const since = args.cursor == null ? this.latestEventSeq() : decodeCursor(args.cursor);
+    if (since === null) {
+      return { error: { code: "invalid_params", message: `Unparseable cursor: ${args.cursor}` } };
+    }
+
     const argumentsJson = JSON.stringify({ doc_id: this.name });
     const id = await subscriptionId(identity.id, args.url, args.name, argumentsJson);
+    // A row exists only for a callback that passed the handshake, so any
+    // unexpired one of this principal's for the same URL vouches for it.
+    const live = this.sql<{ id: string; url: string; expires_at: number }>`
+      SELECT id, url, expires_at FROM subscriptions WHERE principal = ${identity.id}
+    `.filter((row) => row.expires_at >= Date.now());
+    if (!live.some((row) => row.url === args.url)) {
+      const failure = await verifyCallback({ url: args.url, secret: args.secret, subscriptionId: id });
+      if (failure) {
+        return {
+          error: {
+            code: "callback_endpoint",
+            message: `The callback did not confirm it wants these events (${failure}). It must answer the signed verification POST with a 2xx and {"challenge": "<the same value>"}.`,
+            data: { reason: failure },
+          },
+        };
+      }
+    }
+    const now = Date.now();
     const ttl = grantTtlMs(args.ttlMs, this.docExpiresAt(), now);
     const expiresAt = now + ttl;
 
@@ -1777,12 +2015,23 @@ class DocumentAgent extends Agent {
       VALUES (${id}, ${identity.id}, ${verified.entry.name}, ${args.url}, ${args.secret}, ${args.name}, ${argumentsJson}, ${expiresAt}, ${null}, ${1}, ${now})
     `;
 
-    const seqRows = this.sql<{ seq: number }>`
-      SELECT seq FROM events ORDER BY seq ASC
-    `;
-    const watermark = encodeCursor(seqRows.length ? seqRows[seqRows.length - 1].seq : 0);
+    const refreshBefore = new Date(expiresAt).toISOString();
+    // A live subscription is already past the caller's cursor or working on it.
+    if (args.cursor == null || live.some((row) => row.id === id)) {
+      return { id, refreshBefore, cursor: encodeCursor(this.watermark(id, this.latestEventSeq())), truncated: false };
+    }
 
-    return { id, refreshBefore: new Date(expiresAt).toISOString(), cursor: watermark, truncated: false };
+    // A lapsed one resumes from where the caller got to.
+    const floor = args.maxAgeMs !== undefined ? now - args.maxAgeMs : 0;
+    const sub = { id, url: args.url, secret: args.secret, failing_since: null };
+    let truncated = false;
+    for (const row of this.sql<EventRow>`SELECT * FROM events WHERE seq > ${since} ORDER BY seq ASC`) {
+      const occurrence = this.occurrenceFor(row, args.name, verified.entry.name);
+      if (!occurrence) continue;
+      if (row.created_at < floor) truncated = true;
+      else this.startDelivery(sub, occurrence, row.seq);
+    }
+    return { id, refreshBefore, cursor: encodeCursor(this.watermark(id, this.latestEventSeq())), truncated };
   }
 
   /** The sketch's `events/unsubscribe`: eager teardown by subscription key. */
@@ -1806,41 +2055,92 @@ class DocumentAgent extends Agent {
   }
 
   /**
-   * Wakes the owner of an addressed agent through their identity-wide wake
-   * target (docs/plans/2026-09-06-agent-wake-plan.md): mentions and thread
-   * replies only, never digests, and only for signed-in agents (a roster row
-   * with an owner). The Registry holds the target and does the sending, so
-   * this just names the event; without a Registry binding (the test harness)
-   * it is a no-op.
+   * Queues a wake for the agent an event concerns, through its owner's
+   * identity-wide wake target (docs/plans/2026-09-06-agent-wake-plan.md):
+   * mentions and thread replies for the agent they name, and a plain comment
+   * for the agent that created the document, unless `told` says it was
+   * addressed to some agent already: one comment, one answer. Never digests, and only for signed-in agents (a
+   * roster row with an owner). Without a Registry binding (the test
+   * harness) it is a no-op.
+   *
+   * One wake is one hosted session, so events that arrive together go
+   * together: a comment waits WAKE_BATCH_MS for more, and anything within
+   * WAKE_SPACING_MS of the last wake waits for that to pass. The wait is on
+   * the alarm, so the document can sleep through it.
    */
-  private dispatchWake(seq: number, internalType: string, payload: unknown): void {
-    if (internalType !== "mention" && internalType !== "thread_reply") return;
-    const registryBinding = (this as unknown as { env?: Env }).env?.Registry;
-    if (!registryBinding) return;
-    const data = (payload ?? {}) as { agent?: string; text?: string; threadId?: string };
-    if (!data.agent) return;
-    const rows = this.sql<{ owner: string | null }>`SELECT owner FROM roster WHERE name = ${data.agent}`;
-    const owner = rows[0]?.owner;
-    if (!owner) return;
+  private dispatchWake(seq: number, internalType: string, payload: unknown, told?: Set<string>): void {
+    if (!this.registryStub()) return;
+    const data = (payload ?? {}) as { agent?: string; text?: string; threadId?: string; thread_id?: string };
+    const plain = internalType === "comment_created";
+    if (!plain && internalType !== "mention" && internalType !== "thread_reply") return;
+    const agent = plain ? this.creatorAgent() : data.agent;
+    if (!agent || (plain && told?.size) || !this.ownerOf(agent)) return;
 
+    const threadId = data.threadId ?? data.thread_id;
     const event: WakeEvent = {
-      name: internalType === "mention" ? "mention" : "thread.reply",
+      name: plain ? "comment.created" : internalType === "mention" ? "mention" : "thread.reply",
       docId: this.name,
-      agent: data.agent,
+      agent,
       ...(data.text !== undefined ? { text: data.text } : {}),
-      ...(data.threadId !== undefined ? { threadId: data.threadId } : {}),
+      ...(threadId !== undefined ? { threadId } : {}),
       timestamp: new Date().toISOString(),
       eventId: eventId(this.name, seq),
     };
+    this.sql`INSERT INTO wake_queue (agent, event) VALUES (${agent}, ${JSON.stringify(event)})`;
+    const now = Date.now();
+    const free = (this.lastWakeAt.get(agent) ?? 0) + WAKE_SPACING_MS;
+    this.bookWake(agent, Math.max(free, plain ? now + WAKE_BATCH_MS : now));
+  }
+
+  private ownerOf(agent: string): string | null {
+    const rows = this.sql<{ owner: string | null }>`SELECT owner FROM roster WHERE name = ${agent}`;
+    return rows[0]?.owner ?? null;
+  }
+
+  /** Sends an agent's queued wakes at `due`, or sooner if that is already booked. */
+  private bookWake(agent: string, due: number): void {
+    const key = `${WAKE_TASK_PREFIX}${agent}`;
+    if (due <= Date.now()) {
+      this.unscheduleTask(key);
+      this.sendWakes(agent);
+      return;
+    }
+    const booked = this.sql<{ due: number }>`SELECT due FROM schedule WHERE key = ${key}`[0]?.due;
+    if (booked === undefined || due < booked) this.scheduleTask(key, due);
+  }
+
+  /** Sends everything queued for an agent as one wake. */
+  private sendWakes(agent: string): void {
+    const registryStub = this.registryStub();
+    const owner = this.ownerOf(agent);
+    const queued = this.sql<{ id: number; event: string }>`SELECT id, event FROM wake_queue WHERE agent = ${agent} ORDER BY id ASC`;
+    this.sql`DELETE FROM wake_queue WHERE agent = ${agent}`;
+    if (!registryStub || !owner || queued.length === 0) return;
+
+    const [first, ...also] = queued.slice(-WAKE_BATCH_MAX).map((row) => JSON.parse(row.event) as WakeEvent);
+    this.lastWakeAt.set(agent, Date.now());
     const delivery = (async () => {
-      const registry = (await getAgentByName(registryBinding, "global")) as unknown as Registry;
+      const registry = await registryStub;
       // A document has no request in hand; PUBLIC_ORIGIN (if set) names the
       // instance, else the Registry falls back to the origin the target was
       // saved from.
-      await registry.wake({ principal: owner, event, origin: configuredOrigin(this.env) ?? undefined });
+      const outcome = await registry.wake({
+        principal: owner,
+        event: also.length > 0 ? { ...first, also } : first,
+        origin: configuredOrigin(this.env) ?? undefined,
+      });
+      if (outcome.fired || outcome.reason !== "throttled") return;
+      // The Registry remembers a wake this instance forgot when it slept.
+      for (const row of queued) this.sql`INSERT INTO wake_queue (agent, event) VALUES (${agent}, ${row.event})`;
+      this.bookWake(agent, Date.now() + WAKE_SPACING_MS);
     })().catch((err: unknown) => console.error("wake dispatch failed:", err));
+    this.keepAlive(delivery);
+  }
+
+  /** Lets work outlive the call that started it. Test doubles have no waitUntil. */
+  private keepAlive(work: Promise<unknown>): void {
     const ctx = (this as unknown as { ctx?: { waitUntil?: (p: Promise<unknown>) => void } }).ctx;
-    if (ctx?.waitUntil) ctx.waitUntil(delivery);
+    if (ctx?.waitUntil) ctx.waitUntil(work);
   }
 
   /**
@@ -1848,15 +2148,9 @@ class DocumentAgent extends Agent {
    * Runs off the hot path via waitUntil where available; each delivery
    * retries briefly and marks sustained failure for suspension.
    */
-  private dispatchWebhooks(seq: number, internalType: string, payload: unknown): void {
-    const occurrence = buildOccurrence({
-      docId: this.name,
-      seq,
-      internalType,
-      payload,
-      createdAt: Date.now(),
-    });
-    if (!occurrence) return; // internal event type with no wire mapping
+  private dispatchWebhooks(row: EventRow): void {
+    const name = eventCatalog().find((e) => eventTypeByName(e.name)?.internalType === row.type)?.name;
+    if (!name) return; // internal event type with no wire mapping
 
     const now = Date.now();
     const candidates = this.sql<{
@@ -1869,9 +2163,8 @@ class DocumentAgent extends Agent {
       active: number;
     }>`
       SELECT id, url, secret, agent_name, failing_since, expires_at, active
-      FROM subscriptions WHERE name = ${occurrence.name}
+      FROM subscriptions WHERE name = ${name}
     `;
-    const subs: typeof candidates = [];
     for (const sub of candidates) {
       // Lazy TTL expiry: reap lapsed rows whenever we dispatch.
       if (sub.expires_at < now) {
@@ -1879,23 +2172,37 @@ class DocumentAgent extends Agent {
         continue;
       }
       if (sub.active !== 1) continue;
-      subs.push(sub);
+      const occurrence = this.occurrenceFor(row, name, sub.agent_name);
+      if (occurrence) this.startDelivery(sub, occurrence, row.seq);
     }
-    if (subs.length === 0) return;
+  }
 
-    const data = (payload ?? {}) as { agent?: string; actor?: string };
-    const type = eventTypeByName(occurrence.name);
+  /**
+   * The position a subscriber may safely resume from: `seq`, unless an
+   * earlier event is still being delivered, then just before that one.
+   */
+  private watermark(subscription: string, seq: number): number {
+    let safe = seq;
+    for (const pending of this.inFlight.get(subscription) ?? []) if (pending < seq) safe = Math.min(safe, pending - 1);
+    return safe;
+  }
 
-    for (const sub of subs) {
-      if (data.actor === sub.agent_name) continue; // the subscriber's own doing
-      if (type?.addressed && data.agent !== sub.agent_name) continue;
-      const delivery = this.deliverWebhook(sub, occurrence);
-      // The Agents SDK exposes the DO's state as this.ctx; guard for test
-      // doubles that don't implement waitUntil.
-      const ctx = (this as unknown as { ctx?: { waitUntil?: (p: Promise<unknown>) => void } }).ctx;
-      if (ctx?.waitUntil) ctx.waitUntil(delivery);
-      else void delivery;
-    }
+  private startDelivery(
+    sub: { id: string; url: string; secret: string; failing_since: number | null },
+    occurrence: EventOccurrence,
+    seq: number,
+  ): void {
+    const pending = this.inFlight.get(sub.id) ?? new Set<number>();
+    this.inFlight.set(sub.id, pending.add(seq));
+    const body = { ...occurrence, cursor: encodeCursor(this.watermark(sub.id, seq)) };
+    this.keepAlive(
+      this.deliverWebhook(sub, body)
+        .catch((err: unknown) => console.error("webhook delivery failed:", err))
+        .finally(() => {
+          pending.delete(seq);
+          if (pending.size === 0) this.inFlight.delete(sub.id);
+        }),
+    );
   }
 
   private async deliverWebhook(
@@ -1903,31 +2210,23 @@ class DocumentAgent extends Agent {
     occurrence: EventOccurrence,
   ): Promise<void> {
     const body = JSON.stringify(occurrence);
-    const headers = {
-      "Content-Type": "application/json",
-      "X-MCP-Subscription-Id": sub.id,
-      ...(await signWebhook({
+    for (const delay of [0, ...DELIVERY_RETRY_DELAYS_MS]) {
+      if (delay > 0) await sleep(delay);
+      const outcome = await postSigned({
+        url: sub.url,
         secret: sub.secret,
+        subscriptionId: sub.id,
         messageId: occurrence.eventId,
-        timestampSeconds: Math.floor(Date.now() / 1000),
         body,
-      })),
-    };
-
-    const attempts = [0, ...DELIVERY_RETRY_DELAYS_MS];
-    for (let i = 0; i < attempts.length; i++) {
-      if (attempts[i] > 0) await sleep(attempts[i]);
-      try {
-        const res = await fetch(sub.url, { method: "POST", headers, body });
-        if (res.ok) {
-          if (sub.failing_since !== null) {
-            this.sql`UPDATE subscriptions SET failing_since = ${null} WHERE id = ${sub.id}`;
-          }
-          return;
+      });
+      if (outcome.ok) {
+        if (sub.failing_since !== null) {
+          this.sql`UPDATE subscriptions SET failing_since = ${null} WHERE id = ${sub.id}`;
         }
-      } catch {
-        // fall through to retry
+        return;
       }
+      // The receiver refused this event for good, which says nothing about the next.
+      if (!outcome.retryable) return;
     }
 
     // All attempts failed: start (or continue) the sustained-failure clock;
@@ -1948,6 +2247,12 @@ class DocumentAgent extends Agent {
   async revokeAgentEntry(name: string): Promise<{ ok: true } | { error: AgentError }> {
     this.ensureInitialised();
     this.sql`DELETE FROM roster WHERE name = ${name}`;
+    // Nothing more is delivered to an agent that no longer has a place here.
+    this.sql`DELETE FROM subscriptions WHERE agent_name = ${name}`;
+    this.sql`DELETE FROM wake_queue WHERE agent = ${name}`;
+    for (const conn of this.getConnections()) {
+      if (listenerOf(conn)?.agent === name) conn.close(STREAM_REVOKED, "Access revoked");
+    }
     this.clearAgentIdleTimer(name);
     this.setAgentPresence(name, null);
     return { ok: true };
@@ -2979,9 +3284,19 @@ class DocumentAgent extends Agent {
    * once it performs a mutation, as a caret) and (re)starts its 5-minute
    * idle timer. Any valid token may join — presence is not a capability.
    */
-  async agentJoin(identity: AgentIdentity, status?: string): Promise<{ ok: true } | { error: AgentError }> {
+  async agentJoin(
+    identity: AgentIdentity,
+    status?: string,
+    opts?: { creator?: boolean },
+  ): Promise<{ ok: true } | { error: AgentError }> {
     const verified = await this.verifyIdentity(identity);
     if ("error" in verified) return verified;
+    // Set by create_document only: plain comments wake this agent.
+    if (opts?.creator && this.creatorAgent() === null) {
+      this.sql`
+        INSERT INTO doc_state (key, value) VALUES ('creatorAgent', ${sqlBlob(new TextEncoder().encode(verified.entry.name))})
+      `;
+    }
 
     const { name, label, color, client } = verified.entry;
     this.setAgentPresence(name, {
@@ -3025,7 +3340,7 @@ class DocumentAgent extends Agent {
   /** Sends a hand-encoded MSG_AWARENESS frame to every connected client. */
   private broadcastAgentPresence(clientId: number, clock: number, state: AgentPresenceState | null): void {
     const frame = encodeAgentAwareness(clientId, clock, state);
-    for (const conn of this.getConnections()) {
+    for (const conn of this.editorConnections()) {
       conn.send(frame);
     }
   }
@@ -3083,7 +3398,7 @@ class DocumentAgent extends Agent {
 
   /** Whether any (human) WebSocket client is currently connected. */
   private hasHumanConnections(): boolean {
-    for (const _conn of this.getConnections()) {
+    for (const _conn of this.editorConnections()) {
       return true;
     }
     return false;
@@ -3577,7 +3892,7 @@ class DocumentAgent extends Agent {
    */
   private broadcastToAll(bytes: Uint8Array) {
     const buf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
-    for (const conn of this.getConnections()) {
+    for (const conn of this.editorConnections()) {
       conn.send(buf);
     }
   }
@@ -3593,7 +3908,7 @@ class DocumentAgent extends Agent {
             (message as Uint8Array).byteLength,
           );
     const buf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
-    for (const conn of this.getConnections()) {
+    for (const conn of this.editorConnections()) {
       if (conn.id !== excludeId) {
         conn.send(buf);
       }

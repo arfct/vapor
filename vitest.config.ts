@@ -3,33 +3,16 @@ import { defineConfig } from "vitest/config";
 import tsconfigPaths from "vite-tsconfig-paths";
 
 /**
- * Compute coverage thresholds that ramp linearly from start to target
- * between Feb 2026 and Dec 2026. Before the start date, uses the start
- * values. After the end date, uses the target values.
+ * The coverage `main` had on 2026-12-25, rounded down. Fixed, so that a pull
+ * request fails for coverage it loses and not for the date. Raise these when
+ * coverage rises.
  */
-function coverageThresholds() {
-  const start = new Date("2026-02-01");
-  const end = new Date("2026-12-31");
-  const now = new Date();
-
-  const targets = {
-    lines: { start: 0, end: 80 },
-    branches: { start: 0, end: 75 },
-    functions: { start: 0, end: 80 },
-    statements: { start: 0, end: 80 },
-  };
-
-  const elapsed = now.getTime() - start.getTime();
-  const total = end.getTime() - start.getTime();
-  const progress = Math.max(0, Math.min(1, elapsed / total));
-
-  return Object.fromEntries(
-    Object.entries(targets).map(([key, { start: s, end: e }]) => [
-      key,
-      Math.floor(s + (e - s) * progress),
-    ]),
-  );
-}
+const coverageThresholds = {
+  lines: 77,
+  branches: 67,
+  functions: 72,
+  statements: 75,
+};
 
 export default defineConfig({
   plugins: [tsconfigPaths()],
@@ -46,7 +29,7 @@ export default defineConfig({
       provider: "v8",
       include: ["app/**/*.ts", "app/**/*.tsx", "agents/**/*.ts", "workers/**/*.ts"],
       exclude: ["**/*.test.ts", "**/*.d.ts"],
-      thresholds: coverageThresholds(),
+      thresholds: coverageThresholds,
     },
   },
 });

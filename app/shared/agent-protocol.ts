@@ -57,9 +57,13 @@ export interface AgentError {
   code: AgentErrorCode;
   message: string;
   snippet?: string;
+  /** Machine-readable detail, passed on as the JSON-RPC error's `data`. */
+  data?: Record<string, unknown>;
 }
 
 export type AgentErrorCode =
+  /** A webhook URL that failed the verification handshake or could not be reached. */
+  | "callback_endpoint"
   | "stale_anchor"
   /** Anchor's block id exists but its content hash is out of date. */
   | "stale_block"

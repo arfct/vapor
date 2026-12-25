@@ -2,6 +2,8 @@ import { createRequestHandler, RouterContextProvider } from "react-router";
 import { routeAgentRequest, getAgentByName } from "agents";
 import { cloudflareContext } from "../app/lib/cloudflare.server";
 import { VaporMcp, type VaporMcpProps } from "../agents/mcp";
+import { createMcpServer, SERVER_INSTRUCTIONS, serverInfo, VaporServer } from "../agents/vapor-server";
+import { handleModernMcp, isModernMcp } from "./mcp-modern";
 import {
   handleRawMarkdown,
   handleMcpHelp,
@@ -272,6 +274,30 @@ async function handle(request: Request, env: Env, ctx: ExecutionContext, framed:
       auth: { principal: claims.principal, email: claims.email, caps: claims.caps },
       origin: url.origin,
     };
+    // Protocol 2026-07-28 has no sessions, so it needs no session server.
+    // Signed in only: an anonymous agent is its session, and would be a
+    // different agent on every request without one.
+    if (isModernMcp(request)) {
+      return handleModernMcp(request, {
+        serverInfo: serverInfo(env),
+        instructions: SERVER_INSTRUCTIONS,
+        vapor: (clientName) => {
+          const vapor = new VaporServer(createMcpServer(env), {
+            env,
+            props: () => props,
+            session: () => "",
+            clientName: () => clientName,
+          });
+          vapor.registerTools();
+          return vapor;
+        },
+        openListener: async (docId, ticket) => {
+          const stub = await getAgentByName(env.DocumentAgent, docId);
+          const response = await stub.fetch(`https://do/?events_ticket=${ticket}`, { headers: { Upgrade: "websocket" } });
+          return response.webSocket;
+        },
+      });
+    }
     // ExecutionContext.props is readonly, so hand the MCP handler its own
     // context carrying the props it plumbs through to the Durable Object.
     // tracing/abort (new in recent workers-types) are unused by the MCP
